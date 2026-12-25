@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       source_zip:
-        description: "Repository-relative path to the uploaded source ZIP"
-        required: true
-        default: "SystemNNN-Emberfall-English-Text-Fix.zip"
+        description: "ZIP path in the repository (leave default to auto-detect)"
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -21,34 +21,63 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - name: Check out workflow repository (contains the ZIP)
+      - name: Check out repository (including uploaded ZIP)
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Extract and validate source ZIP
+      - name: Locate, extract and validate source ZIP
         id: source
         env:
           SOURCE_ZIP: ${{ inputs.source_zip }}
         run: |
           python3 - <<'PY'
           import os, pathlib, zipfile
-          archive = pathlib.Path(os.environ["SOURCE_ZIP"])
-          if not archive.is_file():
-              raise SystemExit(f"ZIP not found in repository: {archive}")
+
+          requested = os.environ.get("SOURCE_ZIP", "").strip()
+          if requested:
+              archive = pathlib.Path(requested)
+              if not archive.is_file():
+                  raise SystemExit(
+                      f"ZIP not found: {requested}\n"
+                      "Upload that ZIP to the repository, or leave the input blank "
+                      "to let the workflow auto-detect a ZIP."
+                  )
+          else:
+              ignored = {".git", "extracted-source"}
+              candidates = [
+                  p for p in pathlib.Path(".").rglob("*.zip")
+                  if not any(part in ignored for part in p.parts)
+              ]
+              if len(candidates) == 0:
+                  raise SystemExit(
+                      "No .zip file found in the repository. Upload the source ZIP "
+                      "to the repository root, commit it, then rerun this workflow."
+                  )
+              if len(candidates) > 1:
+                  names = "\n".join(f" - {p}" for p in candidates)
+                  raise SystemExit(
+                      "More than one ZIP was found. Enter the desired repository-relative "
+                      f"path in the workflow's source_zip input:\n{names}"
+                  )
+              archive = candidates[0]
+
+          print(f"Using source ZIP: {archive}")
           destination = pathlib.Path("extracted-source").resolve()
-          destination.mkdir()
+          destination.mkdir(exist_ok=True)
+
           with zipfile.ZipFile(archive) as zf:
               for item in zf.infolist():
                   target = (destination / item.filename).resolve()
                   if target != destination and destination not in target.parents:
                       raise SystemExit(f"Unsafe path in ZIP: {item.filename}")
               zf.extractall(destination)
+
           candidates = list(destination.rglob("platform/android/build_player.py"))
           if len(candidates) != 1:
               raise SystemExit(
                   "Expected exactly one platform/android/build_player.py in the ZIP; "
-                  f"found {len(candidates)}"
+                  f"found {len(candidates)}. Make sure you uploaded the Emberfall source ZIP."
               )
           root = candidates[0].parents[2]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
@@ -90,7 +119,11 @@ jobs:
           SOURCE_ROOT: ${{ steps.source.outputs.root }}
         run: |
           apk="$(find "$SOURCE_ROOT/build/tyranor" -maxdepth 1 -type f -name '*.apk' -print -quit)"
-          test -n "$apk"
+          if [ -z "$apk" ]; then
+            echo "No APK found in $SOURCE_ROOT/build/tyranor"
+            find "$SOURCE_ROOT/build" -maxdepth 4 -type f | head -200 || true
+            exit 1
+          fi
           test -s "$apk"
           echo "path=$apk" >> "$GITHUB_OUTPUT"
           sha256sum "$apk"
